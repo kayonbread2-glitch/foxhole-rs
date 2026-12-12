@@ -181,12 +181,13 @@ impl Connection for Http1 {
 
     fn next_frame(&mut self) -> Result<(Request<Self::Body>, Self::Responder), std::io::Error> {
         if let Some(sender) = &self.unfinished {
-            loop {
-                if self.read >= self.buf.len() {
-                    break;
+            while self.read < self.buf.len() {   
+                let n = self.conn.read(&mut self.buf[self.read..])?;
+
+                if n == 0 {
+                    return Err(std::io::Error::new(ErrorKind::BrokenPipe, "Failed to finish request"))
                 }
 
-                let n = self.conn.read(&mut self.buf[self.read..])?;
                 self.read += n;
             }
 
@@ -197,9 +198,13 @@ impl Connection for Http1 {
             self.unfinished = None;
         }
 
-        let n = self.conn.read(&mut self.buf[self.read..])?;
-
-        self.read += n;
+        let n = if take_request(&self.buf[..self.read]).is_ok() {
+            1
+        } else {
+            let n = self.conn.read(&mut self.buf[self.read..])?;
+            self.read += n;
+            n
+        };
 
         let (req, body_idx) = take_request(&self.buf[..self.read]).map_err(|e| match e {
             ParseError::Unfinished => {
@@ -227,6 +232,7 @@ impl Connection for Http1 {
                 .expect("Should not fail to send before dropped sender");
 
             self.buf = self.buf[body_idx..].to_vec();
+            self.buf.resize(8192, 0);
             self.unfinished = None;
             self.read -= body_idx;
         } else if self.read >= body_idx + body_len {
@@ -235,12 +241,12 @@ impl Connection for Http1 {
                 .expect("Should not fail to send before dropped sender");
 
             self.buf = self.buf[body_idx + body_len..].to_vec();
+            self.buf.resize(8192, 0);
             self.unfinished = None;
             self.read -= body_idx + body_len;
         } else {
             self.buf = self.buf[body_idx..].to_vec();
             self.buf.resize(body_len, 0);
-
             self.unfinished = Some(sender);
             self.read -= body_idx;
         }
